@@ -284,11 +284,11 @@ def _invoke(
 
 
 def test_manifest_and_sync_own_dsh_agy_adapter(tmp_path: Path) -> None:
+    # DSH retired (Owner authorisation 2026-12-01): the manifest no longer owns the Agy
+    # adapter, so sync must not materialize it (historical source stays in runtime_files).
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["components"]["dsh_agy_adapter"]["source_path"] == "scripts/ops/dsh-agy-adapter"
-    paths = {entry["path"] for entry in manifest["runtime_files"]}
-    assert "scripts/ops/dsh-agy-adapter/index.js" in paths
-    assert "scripts/ops/dsh-agy-adapter/package.json" in paths
+    assert "dsh_agy_adapter" not in manifest["components"]
+    assert "dsh_workflow_guard" not in manifest["components"]
 
     source_repo = _make_source_repo(tmp_path)
     revision = _git(source_repo, "rev-parse", "HEAD")
@@ -296,19 +296,7 @@ def test_manifest_and_sync_own_dsh_agy_adapter(tmp_path: Path) -> None:
     manager_python = tmp_path / "manager-python"
     dispatch_target = tmp_path / "bin" / "nexus-agy-dispatch"
     sync_target = tmp_path / "bin" / "nexus-host-sync"
-    dsh_runtime = tmp_path / "dsh-runtime"
-    adapter_target = dsh_runtime / "node_modules" / "@nexus" / "dsh-llm-agy-pilot"
-    dependency = dsh_runtime / "node_modules" / "@deepseek-ai" / "dsh-llm"
-    dependency.mkdir(parents=True)
-    (dependency / "package.json").write_text(
-        json.dumps({"name": "@deepseek-ai/dsh-llm", "type": "module", "exports": "./index.js"}),
-        encoding="utf-8",
-    )
-    (dependency / "index.js").write_text(
-        "export class LlmAdapter {}\n"
-        "export class LlmError extends Error { constructor(message, code, options={}) { super(message, options); this.code=code } }\n",
-        encoding="utf-8",
-    )
+    adapter_target = tmp_path / "dsh-runtime" / "node_modules" / "@nexus" / "dsh-llm-agy-pilot"
     _write_fake_manager(manager_python)
 
     sync = _invoke(
@@ -323,36 +311,91 @@ def test_manifest_and_sync_own_dsh_agy_adapter(tmp_path: Path) -> None:
     )
     assert sync.returncode == 0, sync.stderr + sync.stdout
     payload = json.loads(sync.stdout)
-    assert payload["components"]["dsh_agy_adapter"]["status"] == "VERIFIED"
-    assert adapter_target.is_symlink()
-    assert adapter_target.resolve().is_dir()
-    assert (adapter_target / "index.js").read_bytes() == DSH_AGY_ADAPTER_INDEX.read_bytes()
-    assert (adapter_target / "package.json").read_bytes() == DSH_AGY_ADAPTER_PACKAGE.read_bytes()
-    import_probe = _run(
-        [
-            "node",
-            "--input-type=module",
-            "-e",
-            f"await import({str((adapter_target / 'index.js').as_uri())!r}); console.log('IMPORT_OK')",
-        ],
-        cwd=tmp_path,
-    )
-    assert import_probe.returncode == 0, import_probe.stderr + import_probe.stdout
-    assert "IMPORT_OK" in import_probe.stdout
+    assert "dsh_agy_adapter" not in payload["components"]
+    assert "dsh_workflow_guard" not in payload["components"]
+    assert not adapter_target.exists() and not adapter_target.is_symlink()
+    assert not (dispatch_target.parent / "nexus-dsh-workflow").is_symlink()
+    assert not (dispatch_target.parent / "nexus-dsh-workflow").exists()
+    # Every other component is still materialized and verified.
+    assert payload["components"]
+    assert all(c["status"] == "VERIFIED" for c in payload["components"].values()), payload[
+        "components"
+    ]
 
-    verified = _invoke(
-        source_repo,
-        runtime_root,
-        manager_python,
-        dispatch_target,
-        sync_target,
-        "verify",
-        desired_bundle=payload["installed_bundle_sha256"],
-        dsh_agy_adapter_target=adapter_target,
+
+def test_sync_unlinks_preexisting_dsh_entrypoints_when_components_absent(tmp_path: Path) -> None:
+    # Upgrade path: first sync a generation that still lists both DSH components, then
+    # sync one that does not. Links must disappear and not be rebuilt; others unchanged.
+    source_repo = _make_source_repo(tmp_path)
+    manifest_path = source_repo / "scripts/ops/nexus-host-runtime-manifest.json"
+    current_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    legacy_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    legacy_manifest["components"]["dsh_workflow_guard"] = {
+        "source_path": "scripts/ops/nexus-dsh-workflow"
+    }
+    legacy_manifest["components"]["dsh_agy_adapter"] = {
+        "source_path": "scripts/ops/dsh-agy-adapter"
+    }
+    manifest_path.write_text(json.dumps(legacy_manifest, indent=2) + "\n", encoding="utf-8")
+    _git(source_repo, "add", "scripts/ops/nexus-host-runtime-manifest.json")
+    _git(source_repo, "commit", "-m", "legacy generation with DSH components")
+    legacy_revision = _git(source_repo, "rev-parse", "HEAD")
+
+    runtime_root = tmp_path / "runtime"
+    manager_python = tmp_path / "manager-python"
+    dispatch_target = tmp_path / "bin" / "nexus-agy-dispatch"
+    sync_target = tmp_path / "bin" / "nexus-host-sync"
+    adapter_target = tmp_path / "dsh-runtime" / "node_modules" / "@nexus" / "dsh-llm-agy-pilot"
+    guard_target = dispatch_target.parent / "nexus-dsh-workflow"
+    dependency = tmp_path / "dsh-runtime" / "node_modules" / "@deepseek-ai" / "dsh-llm"
+    dependency.mkdir(parents=True)
+    (dependency / "package.json").write_text(
+        json.dumps({"name": "@deepseek-ai/dsh-llm", "type": "module", "exports": "./index.js"}),
+        encoding="utf-8",
     )
-    assert verified.returncode == 0, verified.stderr + verified.stdout
-    verified_payload = json.loads(verified.stdout)
-    assert verified_payload["components"]["dsh_agy_adapter"]["status"] == "VERIFIED"
+    (dependency / "index.js").write_text("export class LlmAdapter {}\n", encoding="utf-8")
+    _write_fake_manager(manager_python)
+
+    def _sync(revision: str) -> dict:
+        proc = _invoke(
+            source_repo,
+            runtime_root,
+            manager_python,
+            dispatch_target,
+            sync_target,
+            "sync",
+            revision=revision,
+            dsh_agy_adapter_target=adapter_target,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        return json.loads(proc.stdout)
+
+    legacy = _sync(legacy_revision)
+    assert legacy["components"]["dsh_workflow_guard"]["status"] == "VERIFIED"
+    assert legacy["components"]["dsh_agy_adapter"]["status"] == "VERIFIED"
+    assert guard_target.is_symlink() and adapter_target.is_symlink()
+    old_generation = adapter_target.resolve()
+
+    manifest_path.write_text(json.dumps(current_manifest, indent=2) + "\n", encoding="utf-8")
+    _git(source_repo, "add", "scripts/ops/nexus-host-runtime-manifest.json")
+    _git(source_repo, "commit", "-m", "retire DSH components")
+    new_revision = _git(source_repo, "rev-parse", "HEAD")
+
+    upgraded = _sync(new_revision)
+    assert "dsh_workflow_guard" not in upgraded["components"]
+    assert "dsh_agy_adapter" not in upgraded["components"]
+    assert not guard_target.is_symlink() and not guard_target.exists()
+    assert not adapter_target.is_symlink() and not adapter_target.exists()
+    # Other components are unchanged and verified.
+    expected = set(legacy["components"]) - {"dsh_workflow_guard", "dsh_agy_adapter"}
+    assert set(upgraded["components"]) == expected
+    assert all(c["status"] == "VERIFIED" for c in upgraded["components"].values())
+    # Known residue: the materialized generation directory is not removed by sync.
+    assert old_generation.is_dir()
+
+    again = _sync(new_revision)  # a repeat sync does not rebuild them
+    assert not guard_target.exists() and not adapter_target.is_symlink()
+    assert "dsh_agy_adapter" not in again["components"]
 
 
 def test_workflow_doctor_manifest_requires_canonical_source_root(tmp_path: Path) -> None:
@@ -415,7 +458,7 @@ def test_sync_materializes_exact_generation_and_entrypoints(tmp_path: Path) -> N
     assert payload["components"]["agy_dispatch"]["status"] == "VERIFIED"
     assert payload["components"]["agy_quota"]["status"] == "VERIFIED"
     assert payload["components"]["workflow_doctor"]["status"] == "VERIFIED"
-    assert payload["components"]["dsh_workflow_guard"]["status"] == "VERIFIED"
+    assert "dsh_workflow_guard" not in payload["components"]
     assert payload["components"]["workflow_source_binding"]["status"] == "VERIFIED"
     assert payload["components"]["workflow_source_binding"]["repo_root"] == str(
         source_repo.resolve()
@@ -431,12 +474,7 @@ def test_sync_materializes_exact_generation_and_entrypoints(tmp_path: Path) -> N
     hcom_target = dispatch_target.parent / "hcom-agy-safe"
     assert hcom_target.is_symlink()
     assert hcom_target.resolve().read_bytes() == HCOM_AGY_SAFE.read_bytes()
-    dsh_workflow_target = dispatch_target.parent / "nexus-dsh-workflow"
-    assert dsh_workflow_target.is_symlink()
-    assert dsh_workflow_target.resolve().read_bytes() == DSH_WORKFLOW.read_bytes()
-    assert (
-        dsh_workflow_target.resolve().parent / "exact_base_tool_gate.py"
-    ).read_bytes() == EXACT_BASE_TOOL_GATE.read_bytes()
+    assert not (dispatch_target.parent / "nexus-dsh-workflow").exists()
     hermes_guard_target = dispatch_target.parent / "nexus-hermes-controller-guard"
     hermes_controller_target = dispatch_target.parent / "nexus-hermes-continuation-controller"
     hermes_core_completion_target = dispatch_target.parent / "nexus-hermes-core-completion"

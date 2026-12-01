@@ -234,9 +234,6 @@
       "source_path": "scripts/ops/nexus-workflow-doctor",
       "installer_path": "scripts/ops/install_nexus_workflow_doctor.sh"
     },
-    "dsh_workflow_guard": {
-      "source_path": "scripts/ops/nexus-dsh-workflow"
-    },
     "core_issue_check_local": {
       "source_path": "scripts/ops/nexus-core-issue-check-local"
     },
@@ -257,9 +254,6 @@
     },
     "hermes_launchd": {
       "source_path": "scripts/ops/nexus-hermes-launchd"
-    },
-    "dsh_agy_adapter": {
-      "source_path": "scripts/ops/dsh-agy-adapter"
     }
   }
 }
