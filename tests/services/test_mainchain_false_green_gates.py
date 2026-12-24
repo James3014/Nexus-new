@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -275,6 +277,12 @@ def test_p0_bundle_hash_not_delivery_artifact() -> None:
     assert verdict["gate_passed"] is False
 
 
+# The product runs a sandbox capability only behind macOS sandbox-exec and refuses otherwise
+# (#3439).  Read the host here, not the product's own detection: a broken detection on a Mac
+# must turn these tests red instead of switching them to the refusal expectations.
+HOST_HAS_OS_SANDBOX = sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec")
+
+
 def test_closure_receipt_structural_gates_required() -> None:
     """Phase 5 receipt is mandatory; generate via family canary builder if absent."""
     import json
@@ -296,15 +304,21 @@ def test_closure_receipt_structural_gates_required() -> None:
     assert loaded["fixture_callable_count"] == 0
     assert loaded["routing_surface_changed"] is False
     assert loaded["public_claim_allowed"] is False
-    assert loaded["structural_closure"] is True
-    assert receipt["structural_closure"] is True
+    # Without an OS sandbox the refused sandbox capability is the one thing left open.
+    refused = set() if HOST_HAS_OS_SANDBOX else {"sandbox"}
+    open_capabilities = {b["capability"] for b in loaded.get("structural_blockers") or []}
+    assert open_capabilities == refused, sorted(open_capabilities)
+    assert loaded["structural_closure"] is HOST_HAS_OS_SANDBOX
+    assert receipt["structural_closure"] is HOST_HAS_OS_SANDBOX
     real_structural_blockers = [
         b
         for b in loaded.get("structural_blockers") or []
         if b.get("promotable")
         and b.get("execution_class") in {"DEFAULT_REAL", "TRIGGERED_REAL", "STAGE_OWNED_REAL"}
     ]
-    assert real_structural_blockers == [], real_structural_blockers[:5]
+    assert {b["capability"] for b in real_structural_blockers} == refused, (
+        real_structural_blockers[:5]
+    )
     assert loaded["semantic_closure"] is False
     assert loaded["live_online_complete"] is False
     assert loaded["live_local_complete"] is False
@@ -2837,9 +2851,19 @@ def test_sandbox_executes_command_inside_copied_workspace(tmp_path: Path) -> Non
         },
     })
 
+    outcome = result["response"]["outcome"]
+    if not HOST_HAS_OS_SANDBOX:
+        # Refusal contract: not a success, nothing ran, no isolation or network barrier claimed.
+        assert result["status"] == "FAILED"
+        assert result["gate_passed"] is False
+        assert outcome["semantic_status"] == "FAILED"
+        assert outcome["sandbox_executed"] is False
+        assert outcome["workspace_isolated"] is False
+        assert outcome["exit_code"] == 126
+        assert outcome["network_allowed"] is True
+        return
     assert result["status"] == "SUCCEEDED"
     assert result["gate_passed"] is True
-    outcome = result["response"]["outcome"]
     assert outcome["sandbox_executed"] is True
     assert outcome["workspace_isolated"] is True
     assert outcome["exit_code"] == 0

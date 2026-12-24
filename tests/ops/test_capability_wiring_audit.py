@@ -9,6 +9,8 @@ tracked fixtures; neither needs a model.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -278,6 +280,12 @@ def test_markdown_table_lists_every_row() -> None:
     assert "_exec_a @ f.py:3" in table and "| b | RETIRING" in table
 
 
+# The product runs a sandbox capability only behind macOS sandbox-exec and refuses otherwise
+# (#3439).  Read the host here, not the product's own detection: a broken detection on a Mac
+# must turn these tests red instead of switching them to the refusal expectations.
+HOST_HAS_OS_SANDBOX = sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec")
+
+
 @pytest.fixture(scope="module")
 def e2e_matrix(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     out_root = tmp_path_factory.mktemp("wiring_audit")
@@ -309,14 +317,30 @@ def test_end_to_end_sandbox_returns_stdout_from_an_isolated_workspace(
     e2e_matrix: dict[str, Any],
 ) -> None:
     row = e2e_matrix["rows"]["sandbox"]
-    assert row["verdict"] == audit.REAL, row.get("checks")
     by_name = {check["name"]: check for check in row["checks"]}
+    assert row["untriggered_production_default"]["skip_reason"] == "SKIPPED_POLICY_NOT_TRIGGERED"
+    assert row["trigger_switch"]
+    if not HOST_HAS_OS_SANDBOX:
+        # Refusal contract: nothing ran, nothing was isolated, and it is not a success.
+        assert row["verdict"] == "BLOCKED_semantic_status=FAILED", row.get("checks")
+        assert by_name["sandbox_executed"]["detail"] == "False"
+        assert by_name["exit_code_zero"]["detail"] == "exit_code=126"
+        assert not any(
+            by_name[name]["passed"]
+            for name in (
+                "sandbox_executed",
+                "workspace_isolated_copy",
+                "exit_code_zero",
+                "stdout_token_in_result_file",
+            )
+        ), row["checks"]
+        assert row["negative_control"]["passed"] is False
+        return
+    assert row["verdict"] == audit.REAL, row.get("checks")
     assert (
         by_name["stdout_token_in_result_file"]["passed"]
         and by_name["workspace_isolated_copy"]["passed"]
     )
-    assert row["untriggered_production_default"]["skip_reason"] == "SKIPPED_POLICY_NOT_TRIGGERED"
-    assert row["trigger_switch"]
     assert row["negative_control"]["passed"] is True
 
 
@@ -332,7 +356,13 @@ def test_end_to_end_records_flag_receipts_and_retiring_rows(e2e_matrix: dict[str
         "federation",
     }
     assert (out / "receipts" / "sandbox.json").is_file() and (out / "matrix.md").is_file()
-    assert matrix["verdict_counts"].get("REAL") == 2
+    if HOST_HAS_OS_SANDBOX:
+        assert matrix["verdict_counts"].get("REAL") == 2
+    else:
+        # Only the sandbox row may fall out of REAL.
+        assert matrix["verdict_counts"] == {"BLOCKED": 1, "REAL": 1, "RETIRING": 1}
+        assert rows["mempalace_gate"]["verdict"] == audit.REAL
+        assert rows["sandbox"]["verdict"] == "BLOCKED_semantic_status=FAILED"
 
 
 def test_route_smoke_row_validator_ignores_the_simulated_flag(tmp_path: Path) -> None:
