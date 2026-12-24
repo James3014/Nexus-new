@@ -316,9 +316,9 @@ def test_closure_receipt_structural_gates_required() -> None:
         if b.get("promotable")
         and b.get("execution_class") in {"DEFAULT_REAL", "TRIGGERED_REAL", "STAGE_OWNED_REAL"}
     ]
-    assert {b["capability"] for b in real_structural_blockers} == refused, (
-        real_structural_blockers[:5]
-    )
+    assert {b["capability"] for b in real_structural_blockers} == refused, real_structural_blockers[
+        :5
+    ]
     assert loaded["semantic_closure"] is False
     assert loaded["live_online_complete"] is False
     assert loaded["live_local_complete"] is False

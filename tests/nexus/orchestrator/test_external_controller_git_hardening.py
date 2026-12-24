@@ -510,6 +510,40 @@ _EXPECTED_HISTORY_PINS = {
     "GIT_CONFIG_KEY_0": "core.commitGraph",
     "GIT_CONFIG_VALUE_0": "false",
 }
+_EXPECTED_HISTORY_PIN_ARGS = [
+    "-c",
+    "core.commitGraph=false",
+    "-c",
+    "core.useReplaceRefs=false",
+    "-c",
+    "core.graftFile=/dev/null",
+]
+# A Target call gets the history pins, then the hardened runner's own settings (which start
+# with hooksPath=/dev/null), then the pins again so they win.
+_EXPECTED_TARGET_ARGS = [
+    "git",
+    *_EXPECTED_HISTORY_PIN_ARGS,
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "commit.gpgSign=false",
+    *_EXPECTED_HISTORY_PIN_ARGS,
+]
+_EXPECTED_TARGET_GIT_KEYS = set(_EXPECTED_HISTORY_PINS) | {
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_ATTR_NOSYSTEM",
+    "GIT_NO_LAZY_FETCH",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+}
 
 
 def test_live_parity_non_external_controller_git_argv_and_env_unchanged(tmp_path, monkeypatch):
@@ -534,11 +568,23 @@ def test_live_parity_non_external_controller_git_argv_and_env_unchanged(tmp_path
         assert stdin == "<absent>"
         if args[:3] == ["git", "-c", "core.hooksPath=/dev/null"]:
             continue  # the ownership-record probe, unchanged
+        if args[1:3] == _EXPECTED_HISTORY_PIN_ARGS[:2]:
+            size = len(_EXPECTED_TARGET_ARGS)
+            assert args[:size] == _EXPECTED_TARGET_ARGS, args
+            assert not args[size].startswith("-"), args
+            assert {k for k in env if k.startswith("GIT_")} == _EXPECTED_TARGET_GIT_KEYS
+            assert _EXPECTED_HISTORY_PINS.items() <= env.items()
+            continue
         assert args[:3] == ["git", "-c", "core.fsmonitor=false"], args
         assert args[3] == "-c" and args[4] in {
             hooks,
             "core.hooksPath=<BASE>/targets/nexus-runtime-targets/.nexus_git_hooks",
         }, args
+        rest = args[5:]
+        if rest[0] != "status":  # the bytes runner's status call carries the env pins only
+            assert rest[:6] == _EXPECTED_HISTORY_PIN_ARGS, args
+            rest = rest[6:]
+        assert not rest[0].startswith("-"), args
         assert not any(a.startswith("--attr-source") or a == "protocol.allow=never" for a in args)
         assert env == expected_env
     # Measurement mode (never live): every call is hardened, whatever the

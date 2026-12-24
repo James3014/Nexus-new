@@ -1648,9 +1648,9 @@ def test_generate_closure_receipt_required() -> None:
         for b in receipt["structural_blockers"]
         if b.get("promotable") and b.get("execution_class") in REAL_EXECUTION_CLASSES
     ]
-    assert {b["capability"] for b in real_structural_blockers} == refused, (
-        real_structural_blockers[:8]
-    )
+    assert {b["capability"] for b in real_structural_blockers} == refused, real_structural_blockers[
+        :8
+    ]
     assert receipt["semantic_closure"] is False
     assert receipt["live_online_complete"] is False
     assert receipt["live_local_complete"] is False

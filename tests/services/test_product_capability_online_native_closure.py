@@ -253,8 +253,17 @@ def test_online_native_canary_is_structurally_valid_but_not_live_claimable(
     if capability == "sandbox" and not HOST_HAS_OS_SANDBOX:
         # Refusal contract (#3439): recorded as a failure with nothing run or isolated.
         assert effect["semantic_status"] == "FAILED"
-        assert _find_key_2732(row["record"], "sandbox_executed") is False
-        assert _find_key_2732(row["record"], "workspace_isolated") is False
+        assert effect["outcome_contributed"] is False
+        # Exact path, indexed: a moved or missing field is an error, never a pass.
+        mainchain = row["record"]["evidence_refs"][0]["payload"]["mainchain_result"]
+        assert mainchain["final_status"] == "FAIL"
+        assert mainchain["gate_passed"] is False
+        results = mainchain["_raw_receipt"]["capability_results"]
+        outcome = results["sandbox"]["response"]["response"]["outcome"]
+        assert outcome["semantic_status"] == "FAILED"
+        assert outcome["sandbox_executed"] is False
+        assert outcome["workspace_isolated"] is False
+        assert outcome["exit_code"] == 126
         assert row["public_claim_allowed"] is False
         return
     assert effect["semantic_status"] in {"SUCCEEDED", "VERIFIED"}
