@@ -1615,6 +1615,12 @@ def build_and_write_closure_receipt() -> dict[str, Any]:
     return receipt
 
 
+# The product runs a sandbox capability only behind macOS sandbox-exec and refuses otherwise
+# (#3439).  Read the host here, not the product's own detection: a broken detection on a Mac
+# must turn these tests red instead of switching them to the refusal expectations.
+HOST_HAS_OS_SANDBOX = sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec")
+
+
 def test_generate_closure_receipt_required() -> None:
     """Receipt generation is mandatory — suite fails closed if generation fails."""
     receipt = build_and_write_closure_receipt()
@@ -1627,7 +1633,11 @@ def test_generate_closure_receipt_required() -> None:
     assert receipt["fixture_callable_count"] == 0
     assert receipt["routing_surface_changed"] is False
     assert receipt["public_claim_allowed"] is False
-    assert receipt["structural_closure"] is True, receipt.get("blockers", [])[:10]
+    # Without an OS sandbox the refused sandbox capability is the one thing left open.
+    refused = set() if HOST_HAS_OS_SANDBOX else {"sandbox"}
+    open_capabilities = {b["capability"] for b in receipt["structural_blockers"]}
+    assert open_capabilities == refused, sorted(open_capabilities)
+    assert receipt["structural_closure"] is HOST_HAS_OS_SANDBOX
     assert int(receipt.get("physical_target_count") or 0) == 35
     phys = receipt.get("physical_observed_execution_coverage") or {}
     assert int(phys.get("physical_target") or 0) == 35
@@ -1638,7 +1648,9 @@ def test_generate_closure_receipt_required() -> None:
         for b in receipt["structural_blockers"]
         if b.get("promotable") and b.get("execution_class") in REAL_EXECUTION_CLASSES
     ]
-    assert real_structural_blockers == [], real_structural_blockers[:8]
+    assert {b["capability"] for b in real_structural_blockers} == refused, real_structural_blockers[
+        :8
+    ]
     assert receipt["semantic_closure"] is False
     assert receipt["live_online_complete"] is False
     assert receipt["live_local_complete"] is False
@@ -1838,6 +1850,15 @@ def test_promotable_family_canary_mainchain_entry(name: str) -> None:
             }
         else:
             expected_positive_statuses = {"AUTH_BLOCKED"}
+    elif name == "sandbox" and not HOST_HAS_OS_SANDBOX:
+        # Refusal contract (#3439): the sandbox runner refuses; it is a failure, never OK.
+        assert pos["final_status"] == "FAIL", (pos["first_broken_edge"], pos)
+        assert pos["gate_passed"] is False
+        assert pos["semantic_status"] == "FAILED"
+        assert _find_key_2732(pos, "sandbox_executed") is False
+        assert _find_key_2732(pos, "workspace_isolated") is False
+        assert neg["final_status"] == "OK", (name, neg["first_broken_edge"], neg)
+        return
     else:
         expected_positive_statuses = {"OK"}
     assert pos["final_status"] in expected_positive_statuses, (

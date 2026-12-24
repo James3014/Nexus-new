@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -181,6 +182,12 @@ def test_online_native_denominator_is_exactly_28() -> None:
     assert set(ONLINE_NATIVE) | STAGE_OWNED | LOCAL_NATIVE == set(PRODUCT_CAPABILITIES)
 
 
+# The product runs a sandbox capability only behind macOS sandbox-exec and refuses otherwise
+# (#3439).  Read the host here, not the product's own detection: a broken detection on a Mac
+# must turn these tests red instead of switching them to the refusal expectations.
+HOST_HAS_OS_SANDBOX = sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec")
+
+
 @pytest.mark.parametrize("capability", ONLINE_NATIVE)
 def test_online_native_canary_is_structurally_valid_but_not_live_claimable(
     capability: str,
@@ -243,6 +250,22 @@ def test_online_native_canary_is_structurally_valid_but_not_live_claimable(
     assert row["verifier_result"] is True
     effect = row["record"]["observable_effect"]["artifact_payload"]
     assert effect["contract_violations"] == []
+    if capability == "sandbox" and not HOST_HAS_OS_SANDBOX:
+        # Refusal contract (#3439): recorded as a failure with nothing run or isolated.
+        assert effect["semantic_status"] == "FAILED"
+        assert effect["outcome_contributed"] is False
+        # Exact path, indexed: a moved or missing field is an error, never a pass.
+        mainchain = row["record"]["evidence_refs"][0]["payload"]["mainchain_result"]
+        assert mainchain["final_status"] == "FAIL"
+        assert mainchain["gate_passed"] is False
+        results = mainchain["_raw_receipt"]["capability_results"]
+        outcome = results["sandbox"]["response"]["response"]["outcome"]
+        assert outcome["semantic_status"] == "FAILED"
+        assert outcome["sandbox_executed"] is False
+        assert outcome["workspace_isolated"] is False
+        assert outcome["exit_code"] == 126
+        assert row["public_claim_allowed"] is False
+        return
     assert effect["semantic_status"] in {"SUCCEEDED", "VERIFIED"}
     assert effect["outcome_contributed"] is True
     consumer = effect["consumer_proof"]
